@@ -11,7 +11,7 @@ assets/js/                scripts: main, lastfm (Listening now), copy (Discord t
                           smooth-scroll, sparkle
 assets/img/               images and cursor
 assets/media/             background video and music
-worker/                   Cloudflare Worker: last.fm proxy at api.k1ttyf.xyz
+worker/                   Cloudflare Worker: Spotify proxy at api.k1ttyf.xyz (see worker/README.md)
 ```
 
 Local preview: `python -m http.server 8000` from the repo root, then open http://localhost:8000/.

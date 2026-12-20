@@ -6,6 +6,6 @@ routes = [
   { pattern = "api.k1ttyf.xyz", custom_domain = true }
 ]
 
-[vars]
-LASTFM_USER = "k1ttyf"
+[observability]
+enabled = true
 

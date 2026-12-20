@@ -1,8 +1,8 @@
-
-const API = 'https://ws.audioscrobbler.com/2.0/';
+const TOKEN_URL = 'https://accounts.spotify.com/api/token';
+const NOW_PLAYING_URL = 'https://api.spotify.com/v1/me/player/currently-playing';
+const TOKEN_CACHE_URL = 'https://cache.internal/spotify-token';
+const NOW_CACHE_URL = 'https://cache.internal/now-playing';
 const NOW_TTL = 15;
-const DURATION_TTL = 86400;
-const PLACEHOLDER = '2a96cbd8b46e442fc41c2b86b821562f';
 
 const ALLOWED_ORIGINS = [/^https:\/\/(www\.)?k1ttyf\.xyz$/, /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/];
 
@@ -16,79 +16,114 @@ const json = (data, origin, status = 200) =>
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': `public, max-age=${NOW_TTL}`,
+      'Cache-Control': status >= 400 ? 'no-store' : `public, max-age=${NOW_TTL}`,
       ...corsHeaders(origin),
     },
   });
 
-const lastfm = async (env, params) => {
-  const url = new URL(API);
-  Object.entries({ ...params, api_key: env.LASTFM_KEY, format: 'json' })
-    .forEach(([k, v]) => url.searchParams.set(k, v));
-  const res = await fetch(url, { headers: { 'User-Agent': 'k1ttyf-np-widget' } });
-  if (!res.ok) throw new Error('last.fm ' + res.status);
-  const data = await res.json();
-  if (data.error) throw new Error('last.fm error ' + data.error);
-  return data;
-};
-
-const getDuration = async (env, ctx, artist, track) => {
-  const cache = caches.default;
-  const key = new Request('https://cache.internal/duration?' + new URLSearchParams({ artist, track }));
-  const hit = await cache.match(key);
-  if (hit) return parseInt(await hit.text(), 10) || 0;
-
-  let ms = 0;
-  try {
-    const data = await lastfm(env, { method: 'track.getInfo', artist, track, autocorrect: 1 });
-    ms = parseInt(data.track && data.track.duration, 10) || 0;
-  } catch (e) {
-    return 0;
+const getAccessToken = async (env, ctx, forceRefresh = false) => {
+  const missing = ['SPOTIFY_CLIENT_ID', 'SPOTIFY_CLIENT_SECRET', 'SPOTIFY_REFRESH_TOKEN']
+    .filter((k) => !env[k]);
+  if (missing.length) {
+    throw new Error(`missing env: ${missing.join(', ')}`);
   }
-  ctx.waitUntil(cache.put(key, new Response(String(ms), {
-    headers: { 'Cache-Control': `public, max-age=${DURATION_TTL}` },
-  })));
-  return ms;
+  const { SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, SPOTIFY_REFRESH_TOKEN } = env;
+
+  const cache = caches.default;
+  const key = new Request(TOKEN_CACHE_URL);
+  if (forceRefresh) {
+    await cache.delete(key);
+  } else {
+    const hit = await cache.match(key);
+    if (hit) return hit.text();
+  }
+
+  const basic = btoa(`${SPOTIFY_CLIENT_ID}:${SPOTIFY_CLIENT_SECRET}`);
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: SPOTIFY_REFRESH_TOKEN,
+  });
+
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${basic}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: body.toString(),
+  });
+
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const err = await res.json();
+      const parts = [err?.error, err?.error_description].filter((v) => typeof v === 'string' && v);
+      if (parts.length) detail = `: ${parts.join(' - ')}`;
+    } catch {}
+    throw new Error(`spotify token ${res.status}${detail}`);
+  }
+
+  const data = await res.json();
+  if (!data?.access_token) {
+    throw new Error('spotify token response missing access_token');
+  }
+
+  const ttl = Math.max(0, (Number(data.expires_in) || 3600) - 60);
+  if (ttl > 0) {
+    ctx.waitUntil(cache.put(key, new Response(data.access_token, {
+      headers: { 'Cache-Control': `public, max-age=${ttl}` },
+    })));
+  }
+
+  return data.access_token;
 };
 
-const pickImage = (t) => {
-  const imgs = t.image || [];
-  const img = imgs.find((i) => i.size === 'extralarge') || imgs[imgs.length - 1];
-  const src = img && img['#text'];
-  return src && !src.includes(PLACEHOLDER) ? src : '';
-};
-
-const estimateStart = (prev, prevDurMs, curDurMs) => {
-  if (!prev || !prev.date || !prevDurMs) return null;
-  const now = Date.now();
-  const guess = parseInt(prev.date.uts, 10) * 1000 + prevDurMs;
-  const limit = curDurMs || 15 * 60 * 1000;
-  if (guess <= now + 5000 && now - guess <= limit) return Math.min(guess, now);
-  return null;
-};
+const fetchCurrentlyPlaying = (token) =>
+  fetch(NOW_PLAYING_URL, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
 
 const buildNowPlaying = async (env, ctx) => {
-  const data = await lastfm(env, { method: 'user.getrecenttracks', user: env.LASTFM_USER, limit: 2 });
-  const tracks = (data.recenttracks && data.recenttracks.track) || [];
-  const cur = tracks[0];
-  if (!cur || !(cur['@attr'] && cur['@attr'].nowplaying === 'true')) return { playing: false };
+  let token = await getAccessToken(env, ctx);
+  let res = await fetchCurrentlyPlaying(token);
 
-  const prev = tracks[1];
-  const artist = cur.artist['#text'];
-  const [durationMs, prevDurMs] = await Promise.all([
-    getDuration(env, ctx, artist, cur.name),
-    prev ? getDuration(env, ctx, prev.artist['#text'], prev.name) : 0,
-  ]);
+  if (res.status === 401) {
+    token = await getAccessToken(env, ctx, true);
+    res = await fetchCurrentlyPlaying(token);
+  }
 
+  if (res.status === 204) return { playing: false };
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const text = (await res.text()).slice(0, 200).trim();
+      if (text) {
+        try {
+          const msg = JSON.parse(text)?.error?.message;
+          detail = `: ${typeof msg === 'string' ? msg : text}`;
+        } catch {
+          detail = `: ${text}`;
+        }
+      }
+    } catch {}
+    throw new Error(`spotify currently-playing ${res.status}${detail}`);
+  }
+
+  const data = await res.json();
+  if (!data?.is_playing || !data?.item || data.item.type !== 'track') {
+    return { playing: false };
+  }
+
+  const track = data.item;
   return {
     playing: true,
-    name: cur.name,
-    artist,
-    album: (cur.album && cur.album['#text']) || '',
-    url: cur.url || '',
-    image: pickImage(cur),
-    durationMs,
-    startMs: estimateStart(prev, prevDurMs, durationMs),
+    name: track.name,
+    artist: (track.artists || []).map((a) => a.name).join(', '),
+    album: track.album?.name || '',
+    url: track.external_urls?.spotify || '',
+    image: track.album?.images?.[0]?.url || '',
+    durationMs: track.duration_ms || 0,
+    startMs: Date.now() - (data.progress_ms || 0),
   };
 };
 
@@ -98,14 +133,17 @@ export default {
     const { pathname } = new URL(request.url);
 
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: { ...corsHeaders(origin), 'Access-Control-Allow-Methods': 'GET' } });
+      return new Response(null, {
+        status: 204,
+        headers: { ...corsHeaders(origin), 'Access-Control-Allow-Methods': 'GET' },
+      });
     }
     if (request.method !== 'GET' || pathname !== '/lastfm/now-playing') {
       return json({ error: 'not found' }, origin, 404);
     }
 
     const cache = caches.default;
-    const key = new Request('https://cache.internal/now-playing');
+    const key = new Request(NOW_CACHE_URL);
     const hit = await cache.match(key);
     if (hit) return json(await hit.json(), origin);
 
@@ -116,6 +154,7 @@ export default {
       })));
       return json(payload, origin);
     } catch (e) {
+      console.error('now-playing error:', e);
       return json({ error: 'upstream' }, origin, 502);
     }
   },
