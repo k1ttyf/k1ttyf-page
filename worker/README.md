@@ -1,8 +1,31 @@
-# k1ttyf-lastfm (Spotify Now Playing)
+# k1ttyf-lastfm (Spotify + Live Audio Sync)
 
-Прокси к Spotify Web API для окошка «Listening now». Секреты хранятся в воркере и на сайт не попадают.
+Cloudflare Worker для карточки «Listening now» и синхронного воспроизведения текущего трека на сайте (`Spotify API → ISRC → Feature.FM → YT-DLP API → Page`). Ключи и куки хранятся в секретах воркера и на сайт не попадают.
 
-Адрес: `https://api.k1ttyf.xyz/lastfm/now-playing`
+Маршруты:
+- `https://api.k1ttyf.xyz/now-playing` — метаданные текущего трека, таймкод и подписанная ссылка на аудиопоток.
+- `https://api.k1ttyf.xyz/audio?v=...&sig=...` — отдаёт и кэширует MP3. Поддерживает `Range` / `206 Partial Content` для перемотки к текущему таймкоду и проверяет HMAC-подпись, чтобы поток не дёргали со стороны.
+
+## Как работает синхронизация
+
+Кэш `/now-playing` живёт до `5` секунд, а в конце трека сам урезается под оставшееся время. Фронтенд опрашивает его раз в `8` секунд (или сразу, когда песня доиграет). Как только приходит новый `audioUrl`, `<audio>` меняет `src`, вызывает `.load()`, обрывает старый MP3 и начинает грузить новый. Если быстро пролистать несколько треков подряд, старые рендеры карточки отменяются, так что отрисуется и заиграет только последний.
+
+После загрузки метаданных аудио перематывается на актуальную позицию Spotify (`Date.now() - startMs`, с поправкой на время скачивания). Если перемотать трек в Spotify больше чем на ~3.5 сек., плеер и полоса прогресса на сайте подтянутся сами.
+
+Если поставить Spotify на паузу, плеер на сайте тоже встанет на паузу. Уже загруженный MP3 при этом не сбрасывается, поэтому после снятия с паузы трек сразу пойдёт с того же места. При желании посетитель может сам нажать паузу или поменять громкость кнопками плеера.
+
+Связка `ISRC → YouTube Music ID` и готовые MP3 лежат в `caches.default` 7 дней. Параллельные запросы к одному и тому же треку склеиваются, чтобы не создавать лишние задачи в YT-DLP.
+
+## Секреты воркера
+
+| Секрет | Назначение |
+| --- | --- |
+| `SPOTIFY_CLIENT_ID` | Client ID приложения Spotify |
+| `SPOTIFY_CLIENT_SECRET` | Client Secret приложения Spotify |
+| `SPOTIFY_REFRESH_TOKEN` | Refresh token со scope `user-read-currently-playing` |
+| `FEATUREFM_COOKIE` | Значение заголовка `Cookie` от `console-api.feature.fm` (`production.connect.sid=...; f_user=...;`) |
+| `YTDLP_API_URL` | Базовый URL вашего YT-DLP API: подойдут и `https://...`, и прямой `http://IP:PORT/api/v1` через `cloudflare:sockets` |
+| `YTDLP_API_KEY` | Ключ для заголовка `X-API-Key` вашего YT-DLP API |
 
 ## Получение `SPOTIFY_REFRESH_TOKEN` (один раз)
 
@@ -48,19 +71,13 @@ npx wrangler login
 npx wrangler secret put SPOTIFY_CLIENT_ID
 npx wrangler secret put SPOTIFY_CLIENT_SECRET
 npx wrangler secret put SPOTIFY_REFRESH_TOKEN
+npx wrangler secret put FEATUREFM_COOKIE
+npx wrangler secret put YTDLP_API_URL
+npx wrangler secret put YTDLP_API_KEY
 npx wrangler deploy
 ```
 
-*(Если раньше был задан ключ Last.fm, его можно удалить: `npx wrangler secret delete LASTFM_KEY`.)*
-
-`deploy` сам создаст `api.k1ttyf.xyz`, сертификат выпускается пару минут. Потом откройте адрес выше: должен прийти JSON с `"playing"`.
-
-## Настройки
-
-- Секреты воркера: `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `SPOTIFY_REFRESH_TOKEN`.
-- Сайты, которым разрешены запросы: `ALLOWED_ORIGINS` в `src/index.js`.
-
-После правок кода снова выполните `npx wrangler deploy`. При смене секретов через `npx wrangler secret put` повторный деплой не нужен.
+`deploy` сам создаст `api.k1ttyf.xyz` (сертификат выпускается пару минут). Если потом поменять секреты через `npx wrangler secret put`, передеплоивать воркер не нужно.
 
 ## Локально
 
@@ -70,39 +87,42 @@ npx wrangler deploy
 SPOTIFY_CLIENT_ID=...
 SPOTIFY_CLIENT_SECRET=...
 SPOTIFY_REFRESH_TOKEN=...
+FEATUREFM_COOKIE=production.connect.sid=...; f_user=...;
+YTDLP_API_URL=https://...
+YTDLP_API_KEY=...
 ```
 
-И запустите `npx wrangler dev` (порт 8787).
-Чтобы сайт брал данные отсюда, поменяйте `ENDPOINT` в `assets/js/lastfm.js`.
+Запустите `npx wrangler dev` (поднимется на порту `8787`). Чтобы сайт брал данные локально, поменяйте `ENDPOINT` в `assets/js/lastfm.js`.
 
 ## Логи и диагностика
 
-В `wrangler.toml` включён `[observability]`, поэтому все ошибки `now-playing error: ...` сохраняются автоматически (без секретов и токенов).
+В `wrangler.toml` включён `[observability]`, так что ошибки пишутся автоматически, без секретов, кук и токенов. Если Feature.FM или YT-DLP не смогли найти или отдать аудио, карточка «Listening now» всё равно будет работать, а причина уйдёт в лог.
 
 ### Где смотреть логи
 
-1. **В панели Cloudflare (задним числом, история логов):**
-   Откройте **Cloudflare Dashboard → Workers & Pages → k1ttyf-lastfm → Logs** (вкладка **Workers Logs** / **Real-time Logs**).
-2. **В терминале (в реальном времени):**
-   ```sh
-   cd worker
-   npx wrangler tail
-   ```
-   Пока команда запущена, откройте `https://api.k1ttyf.xyz/lastfm/now-playing` в браузере — запрос и текст ошибки сразу появятся в консоли. Чтобы видеть только проблемные вызовы или искать по тексту:
-   ```sh
-   npx wrangler tail --search "now-playing error"
-   ```
+- В панели Cloudflare (история): **Cloudflare Dashboard → Workers & Pages → k1ttyf-lastfm → Logs**.
+- В терминале (в реальном времени):
+  ```sh
+  cd worker
+  npx wrangler tail
+  ```
+  Только ошибки:
+  ```sh
+  npx wrangler tail --search "error"
+  ```
 
-### Расшифровка частых ошибок в логах
+### Частые ошибки
 
-- `missing env: SPOTIFY_...` — не задан один из секретов через `npx wrangler secret put` (или в `.dev.vars` при локальном запуске).
-- `spotify token 400: invalid_grant - ...` — неверный или отозванный `SPOTIFY_REFRESH_TOKEN` (нужно заново выпустить `refresh_token`).
+- `missing env: ...` — не хватает одного из секретов в `npx wrangler secret put` (или в `.dev.vars`, если запускаете локально).
+- `spotify token 400: invalid_grant - ...` — неверный или отозванный `SPOTIFY_REFRESH_TOKEN`.
 - `spotify token 401: invalid_client - ...` — неверная пара `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET`.
-- `spotify currently-playing 403: Insufficient client scope` — токен получен без scope `user-read-currently-playing`.
-- `spotify currently-playing 403: Check settings on developer.spotify.com/dashboard...` — приложение Spotify в режиме Development Mode, а аккаунт не добавлен в разделе **User Management** в настройках приложения.
-- `spotify currently-playing 429` — превышен лимит запросов к Spotify API.
+- `spotify currently-playing 403: Insufficient client scope` — токен выпустили без scope `user-read-currently-playing`.
+- `spotify currently-playing 403: Check settings on developer.spotify.com/dashboard...` — приложение Spotify в Development Mode, а ваш аккаунт не добавлен в **User Management**.
+- `feature.fm 401` / `feature.fm 403` — протухла сессия `FEATUREFM_COOKIE`, обновите её через `npx wrangler secret put FEATUREFM_COOKIE`.
+- `feature.fm: youtubemusic not found for isrc=...` — Feature.FM не нашёл этот ISRC на YouTube Music (результат кэшируется на 10 минут).
+- `ytdlp /download ...` / `ytdlp job failed: ...` / `ytdlp job timeout` — что-то упало или зависло на стороне вашего YT-DLP API.
 
 ### Другие проблемы
 
-- Адрес `api.k1ttyf.xyz` не открывается после первого деплоя: подождите выпуск SSL-сертификата пару минут. Если в DNS уже была старая запись `api`, удалите её и задеплойте снова.
-- Ошибка CORS в браузере: сайт открыт с домена, которого нет в `ALLOWED_ORIGINS` в `src/index.js`.
+- `api.k1ttyf.xyz` не открывается после первого деплоя: подождите пару минут, пока выпустится SSL-сертификат. Если в DNS уже лежала старая запись `api`, удалите её и задеплойте снова.
+- В браузере ошибка CORS: сайт открыт с домена, которого нет в `ALLOWED_ORIGINS` в `src/index.js`.

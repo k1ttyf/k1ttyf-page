@@ -1,7 +1,8 @@
 (function () {
-  const ENDPOINT = 'https://api.k1ttyf.xyz/lastfm/now-playing';
+  const ENDPOINT = 'https://api.k1ttyf.xyz/now-playing';
   const PROFILE = 'https://www.last.fm/user/k1ttyf';
-  const POLL_MS = 20000;
+  const POLL_MS = 8000;
+  const DRIFT_MS = 3500;
 
   const root = document.querySelector('.np');
   if (!root) return;
@@ -18,7 +19,8 @@
 
   let current = null;
   let pollTimer = null;
-  let busy = false;
+  let endTimer = null;
+  let renderSeq = 0;
   const SWAP_OUT_MS = 200;
 
   const fmt = (ms) => {
@@ -33,6 +35,16 @@
     fill.style.width = (elapsed / current.durationMs * 100) + '%';
   };
   setInterval(tick, 1000);
+
+  const scheduleEndRefresh = () => {
+    clearTimeout(endTimer);
+    endTimer = null;
+    if (!current || !current.durationMs || current.startMs == null) return;
+    const remaining = current.durationMs - (Date.now() - current.startMs);
+    if (remaining > 0 && remaining < POLL_MS + 2000) {
+      endTimer = setTimeout(update, remaining + 800);
+    }
+  };
 
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -80,6 +92,9 @@
   };
 
   const hide = () => {
+    renderSeq++;
+    clearTimeout(endTimer);
+    endTimer = null;
     wrap.classList.remove('is-on');
     current = null;
   };
@@ -94,40 +109,53 @@
       return;
     }
 
+    if (window.k1ttyfAudio) {
+      window.k1ttyfAudio.sync(np);
+    }
+
     if (!np.playing) {
       hide();
       return;
     }
 
-    const key = np.artist + '\u0000' + np.name;
-    if (busy || (current && current.key === key)) return;
-    busy = true;
-
-    try {
-      const sawChange = current !== null;
-      const startMs = np.startMs != null ? np.startMs : (sawChange ? Date.now() : null);
-      const swapping = sawChange && wrap.classList.contains('is-on');
-
-      const imageOk = np.image
-        ? await Promise.race([preload(np.image), wait(15000).then(() => true)])
-        : false;
-
-      if (swapping) {
-        root.classList.add('is-swapping');
-        await wait(SWAP_OUT_MS);
+    const key = (np.isrc || '') + '\u0000' + np.artist + '\u0000' + np.name;
+    if (current && current.key === key) {
+      if (np.startMs != null && (current.startMs == null || Math.abs(np.startMs - current.startMs) > DRIFT_MS)) {
+        current.startMs = np.startMs;
+        fill.style.transition = 'none';
+        tick();
+        fill.offsetWidth;
+        fill.style.transition = '';
       }
-
-      current = { key, durationMs: np.durationMs, startMs };
-      render(np, startMs, imageOk);
-
-      if (swapping) {
-        root.offsetWidth;
-        root.classList.remove('is-swapping');
-      }
-      wrap.classList.add('is-on');
-    } finally {
-      busy = false;
+      scheduleEndRefresh();
+      return;
     }
+
+    const seq = ++renderSeq;
+    const sawChange = current !== null;
+    const startMs = np.startMs != null ? np.startMs : (sawChange ? Date.now() : null);
+    const swapping = sawChange && wrap.classList.contains('is-on');
+
+    const imageOk = np.image
+      ? await Promise.race([preload(np.image), wait(15000).then(() => true)])
+      : false;
+    if (seq !== renderSeq) return;
+
+    if (swapping) {
+      root.classList.add('is-swapping');
+      await wait(SWAP_OUT_MS);
+      if (seq !== renderSeq) return;
+    }
+
+    current = { key, durationMs: np.durationMs, startMs };
+    render(np, startMs, imageOk);
+    scheduleEndRefresh();
+
+    if (swapping) {
+      root.offsetWidth;
+      root.classList.remove('is-swapping');
+    }
+    wrap.classList.add('is-on');
   };
 
   const start = () => {
@@ -139,11 +167,18 @@
   const stop = () => {
     clearInterval(pollTimer);
     pollTimer = null;
+    clearTimeout(endTimer);
+    endTimer = null;
   };
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) stop(); else start();
+    if (!document.hidden) {
+      if (pollTimer) update(); else start();
+    } else if (!window.k1ttyfAudio || !window.k1ttyfAudio.isEntered()) {
+      stop();
+    }
   });
 
+  window.k1ttyfNowPlaying = { refresh: update };
   start();
 })();

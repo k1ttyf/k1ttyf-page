@@ -578,6 +578,12 @@ button.social-link {
     transform: scale(0.97);
 }
 
+.player-toggle:disabled {
+    opacity: 0.35;
+    cursor: default;
+    pointer-events: none;
+}
+
 .player-toggle .icon {
     width: 16px;
     height: 16px;
