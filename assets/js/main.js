@@ -11,6 +11,9 @@
   const playerToggle = player && player.querySelector('.player-toggle');
   const volumeInput = player && player.querySelector('.player-volume');
   const volumeValue = player && player.querySelector('.player-value');
+  const npCard = document.querySelector('.np');
+  const npStatus = npCard && npCard.querySelector('.np-status');
+  const npStatusText = npStatus && npStatus.querySelector('.np-status-text');
 
   let entered = false;
   let userPaused = false;
@@ -19,6 +22,11 @@
   let startMs = null;
   let durationMs = 0;
   let unlocking = false;
+  let isReadyToPlay = false;
+  let isStalled = false;
+  let stallTimer = null;
+  let failedUrl = '';
+  let endedAtTail = false;
 
   const readSavedVolume = () => {
     try {
@@ -41,17 +49,83 @@
     }
   };
 
+  const getAudioState = () => {
+    const isUnavailable = remotePlaying && (!activeUrl || failedUrl === activeUrl);
+    const wantsPlayback = entered && remotePlaying && Boolean(activeUrl) && !isUnavailable && !userPaused && !endedAtTail;
+    const isLoading = wantsPlayback && (!isReadyToPlay || isStalled);
+    const isPlaying = !unlocking && !isUnavailable && !isLoading && remotePlaying && Boolean(activeUrl) && !audioElement.paused;
+    return { isUnavailable, isLoading, isPlaying };
+  };
+
   const syncPlayer = () => {
-    if (!player || !playerToggle) return;
-    const hasTrack = remotePlaying && Boolean(activeUrl);
-    const isPlaying = !unlocking && hasTrack && !audioElement.paused;
-    player.classList.toggle('is-paused', !isPlaying);
-    player.classList.toggle('is-idle', !hasTrack);
-    playerToggle.disabled = !hasTrack;
-    playerToggle.setAttribute(
-      'aria-label',
-      !hasTrack ? 'На паузе в Spotify' : (isPlaying ? 'Пауза' : 'Играть'),
-    );
+    const { isUnavailable, isLoading, isPlaying } = getAudioState();
+    const hasPlayableTrack = remotePlaying && !isUnavailable;
+
+    if (player && playerToggle) {
+      player.classList.toggle('is-loading', isLoading);
+      player.classList.toggle('is-unavailable', isUnavailable);
+      player.classList.toggle('is-paused', !isPlaying && !isLoading && !isUnavailable);
+      player.classList.toggle('is-idle', !remotePlaying);
+      playerToggle.disabled = !hasPlayableTrack;
+
+      let label = 'Играть';
+      if (!remotePlaying) label = 'На паузе в Spotify';
+      else if (isUnavailable) label = 'Аудио недоступно';
+      else if (isLoading) label = 'Загрузка аудио (нажми для паузы)';
+      else if (isPlaying) label = 'Пауза';
+
+      playerToggle.setAttribute('aria-label', label);
+      playerToggle.title = isUnavailable || isLoading ? label : '';
+    }
+
+    if (npCard) {
+      npCard.classList.toggle('is-audio-loading', isLoading);
+    }
+    if (npStatus && npStatusText) {
+      const showCardStatus = entered && remotePlaying && (isLoading || isUnavailable);
+      if (showCardStatus) {
+        npStatusText.textContent = isLoading ? 'загрузка…' : 'без звука';
+      }
+      npStatus.classList.toggle('is-loading', showCardStatus && isLoading);
+      npStatus.classList.toggle('is-on', showCardStatus);
+    }
+  };
+
+  const clearStall = () => {
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+    isStalled = false;
+  };
+
+  const scheduleStall = () => {
+    if (stallTimer || isStalled) return;
+    stallTimer = setTimeout(() => {
+      stallTimer = null;
+      if (!unlocking && entered && remotePlaying && activeUrl && !userPaused && !audioElement.paused) {
+        isStalled = true;
+        syncPlayer();
+      }
+    }, 180);
+  };
+
+  const playAudio = () => {
+    audioElement.play().catch((err) => {
+      if (err && err.name === 'NotAllowedError') {
+        userPaused = true;
+        clearStall();
+        syncPlayer();
+      }
+    });
+  };
+
+  const startTrackLoad = (url) => {
+    isReadyToPlay = false;
+    endedAtTail = false;
+    clearStall();
+    audioElement.src = url;
+    audioElement.load();
   };
 
   const seekToLive = (force) => {
@@ -67,7 +141,10 @@
     }
     if (audioElement.readyState >= 1) {
       if (force || Math.abs(audioElement.currentTime - targetSec) > DRIFT_SEC) {
-        try { audioElement.currentTime = targetSec; } catch (e) {}
+        try {
+          audioElement.currentTime = targetSec;
+          if (audioElement.readyState < 3) isReadyToPlay = false;
+        } catch (e) {}
       }
     }
     return true;
@@ -80,36 +157,87 @@
   }
 
   audioElement.addEventListener('play', syncPlayer);
-  audioElement.addEventListener('pause', syncPlayer);
+  audioElement.addEventListener('playing', () => {
+    if (unlocking || !activeUrl) return;
+    isReadyToPlay = true;
+    endedAtTail = false;
+    failedUrl = '';
+    clearStall();
+    syncPlayer();
+  });
+  audioElement.addEventListener('canplay', () => {
+    if (unlocking || !activeUrl) return;
+    if (!audioElement.seeking) {
+      isReadyToPlay = true;
+      clearStall();
+      syncPlayer();
+    }
+  });
+  audioElement.addEventListener('seeked', () => {
+    if (unlocking || !activeUrl) return;
+    if (audioElement.readyState >= 3) {
+      isReadyToPlay = true;
+      clearStall();
+      syncPlayer();
+    }
+  });
+  audioElement.addEventListener('waiting', () => {
+    if (unlocking || !activeUrl) return;
+    if (isReadyToPlay) {
+      scheduleStall();
+    }
+    syncPlayer();
+  });
+  audioElement.addEventListener('pause', () => {
+    clearStall();
+    syncPlayer();
+  });
   audioElement.addEventListener('loadedmetadata', () => {
     if (unlocking || !activeUrl) return;
     const canPlay = seekToLive(true);
-    if (canPlay && entered && remotePlaying && !userPaused) {
-      audioElement.play().catch(() => {});
+    if (!canPlay) {
+      endedAtTail = true;
+      clearStall();
+    } else if (entered && remotePlaying && !userPaused) {
+      endedAtTail = false;
+      playAudio();
     }
     syncPlayer();
   });
   audioElement.addEventListener('ended', () => {
+    clearStall();
+    endedAtTail = true;
     syncPlayer();
     setTimeout(() => {
       if (window.k1ttyfNowPlaying) window.k1ttyfNowPlaying.refresh();
     }, 600);
   });
+  audioElement.addEventListener('error', () => {
+    if (unlocking || !activeUrl) return;
+    if (audioElement.getAttribute('src') === activeUrl) {
+      failedUrl = activeUrl;
+      isReadyToPlay = false;
+      clearStall();
+      syncPlayer();
+    }
+  });
 
   if (playerToggle) {
     playerToggle.addEventListener('click', () => {
-      if (!remotePlaying || !activeUrl) return;
-      if (!audioElement.paused) {
+      const { isUnavailable, isLoading } = getAudioState();
+      if (isUnavailable || !remotePlaying || !activeUrl) return;
+      if (isLoading || !audioElement.paused) {
         userPaused = true;
+        clearStall();
         audioElement.pause();
       } else {
         userPaused = false;
+        endedAtTail = false;
         if (audioElement.getAttribute('src') !== activeUrl || audioElement.error) {
-          audioElement.src = activeUrl;
-          audioElement.load();
+          startTrackLoad(activeUrl);
         }
         if (seekToLive(true)) {
-          audioElement.play().catch(() => {});
+          playAudio();
         }
       }
       syncPlayer();
@@ -130,13 +258,17 @@
       if (entered) return;
       entered = true;
 
-      if (remotePlaying && activeUrl) {
+      if (remotePlaying && activeUrl && failedUrl !== activeUrl) {
         if (audioElement.getAttribute('src') !== activeUrl || audioElement.error) {
-          audioElement.src = activeUrl;
-          audioElement.load();
+          startTrackLoad(activeUrl);
         }
-        if (seekToLive(true) && !userPaused) {
-          audioElement.play().catch(() => {});
+        if (!userPaused) {
+          if (seekToLive(true)) {
+            endedAtTail = false;
+            playAudio();
+          } else {
+            endedAtTail = true;
+          }
         }
       } else {
         unlocking = true;
@@ -149,11 +281,10 @@
           audioElement.pause();
           audioElement.muted = false;
           audioElement.volume = prevVol;
-          if (activeUrl) {
-            audioElement.src = activeUrl;
-            audioElement.load();
+          if (activeUrl && failedUrl !== activeUrl) {
+            startTrackLoad(activeUrl);
             if (remotePlaying && !userPaused && seekToLive(true)) {
-              audioElement.play().catch(() => {});
+              playAudio();
             }
           } else {
             audioElement.removeAttribute('src');
@@ -167,6 +298,8 @@
     sync(np) {
       if (!np || !np.playing) {
         remotePlaying = false;
+        endedAtTail = false;
+        clearStall();
         if (!unlocking && !audioElement.paused) {
           audioElement.pause();
         }
@@ -178,8 +311,12 @@
       durationMs = np.durationMs || 0;
 
       if (!np.audioUrl) {
-        remotePlaying = false;
+        remotePlaying = true;
         activeUrl = '';
+        failedUrl = '';
+        isReadyToPlay = false;
+        endedAtTail = false;
+        clearStall();
         if (!unlocking) {
           audioElement.pause();
           audioElement.removeAttribute('src');
@@ -193,22 +330,37 @@
       const wasStopped = !remotePlaying;
       remotePlaying = true;
       activeUrl = np.audioUrl;
+      if (urlChanged) {
+        failedUrl = '';
+        endedAtTail = false;
+      }
 
       if (unlocking) {
+        if (urlChanged) {
+          isReadyToPlay = false;
+          clearStall();
+        }
+        syncPlayer();
+        return;
+      }
+
+      if (failedUrl === activeUrl) {
         syncPlayer();
         return;
       }
 
       if (urlChanged || audioElement.error || audioElement.getAttribute('src') !== activeUrl) {
-        audioElement.src = activeUrl;
-        audioElement.load();
+        startTrackLoad(activeUrl);
         if (entered && !userPaused) {
-          audioElement.play().catch(() => {});
+          playAudio();
         }
       } else {
         const canPlay = seekToLive(wasStopped);
-        if (canPlay && entered && !userPaused && audioElement.paused) {
-          audioElement.play().catch(() => {});
+        if (canPlay) {
+          endedAtTail = false;
+          if (entered && !userPaused && audioElement.paused) {
+            playAudio();
+          }
         }
       }
       syncPlayer();

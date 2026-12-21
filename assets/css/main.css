@@ -489,10 +489,56 @@ button.social-link {
 }
 
 .np-dot {
+    flex: none;
     width: 6px;
     height: 6px;
     border-radius: 50%;
     background: var(--accent);
+}
+
+.np-status {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    color: var(--text-2);
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 200ms var(--ease), visibility 0s linear 200ms;
+}
+
+.np-status.is-on {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity 200ms var(--ease), visibility 0s;
+}
+
+.np-status.is-loading {
+    color: var(--text-1);
+}
+
+.np-spinner {
+    display: none;
+    flex: none;
+    width: 11px;
+    height: 11px;
+    fill: none;
+    stroke-width: 2;
+    stroke-linecap: round;
+}
+
+.np-status.is-loading .np-spinner {
+    display: block;
+    animation: spin 800ms linear infinite;
+}
+
+.spinner-track {
+    stroke: rgba(238, 240, 245, 0.14);
+}
+
+.spinner-arc {
+    stroke: var(--accent);
 }
 
 .np-title,
@@ -527,11 +573,20 @@ button.social-link {
 }
 
 .np-bar {
+    position: relative;
     flex: 1;
     height: 3px;
     border-radius: 2px;
     background: var(--card);
     overflow: hidden;
+}
+
+.np.is-audio-loading .np-bar::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(232, 163, 61, 0.45), transparent);
+    animation: bar-shimmer 1.2s ease-in-out infinite;
 }
 
 .np-fill {
@@ -584,6 +639,10 @@ button.social-link {
     pointer-events: none;
 }
 
+.player.is-unavailable .player-toggle:disabled {
+    opacity: 0.55;
+}
+
 .player-toggle .icon {
     width: 16px;
     height: 16px;
@@ -595,11 +654,25 @@ button.social-link {
 }
 
 .player .icon-play,
-.player.is-paused .icon-pause {
+.player .icon-spinner,
+.player .icon-off,
+.player.is-paused .icon-pause,
+.player.is-loading .icon-pause,
+.player.is-unavailable .icon-pause {
     display: none;
 }
 
-.player.is-paused .icon-play {
+.player.is-loading .icon-spinner {
+    display: block;
+    animation: spin 800ms linear infinite;
+}
+
+.player.is-unavailable .icon-off {
+    display: block;
+    stroke: var(--text-2);
+}
+
+.player.is-paused:not(.is-loading):not(.is-unavailable) .icon-play {
     display: block;
 }
 
@@ -670,6 +743,15 @@ button.social-link {
 @keyframes swing {
     0%, 100% { transform: rotate(1deg); }
     50% { transform: rotate(-1deg); }
+}
+
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+
+@keyframes bar-shimmer {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(100%); }
 }
 
 .nodrag {
