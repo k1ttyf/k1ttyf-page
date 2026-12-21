@@ -3,28 +3,36 @@ import { connect } from 'cloudflare:sockets';
 const TOKEN_URL = 'https://accounts.spotify.com/api/token';
 const NOW_PLAYING_URL = 'https://api.spotify.com/v1/me/player/currently-playing';
 const FEATUREFM_URL = 'https://console-api.feature.fm/smartlink-resolver/';
+const TELEGRAM_BASE_URL = 'https://t.me/';
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const TOKEN_CACHE_URL = 'https://cache.internal/spotify-token';
 const NOW_CACHE_URL = 'https://cache.internal/now-playing-v2';
 const FFM_CACHE_PREFIX = 'https://cache.internal/ffm-video/';
 const JOB_CACHE_PREFIX = 'https://cache.internal/ytdlp-job-v2/';
 const AUDIO_CACHE_PREFIX = 'https://cache.internal/audio-mp3-v2/';
+const AVATAR_CACHE_PREFIX = 'https://cache.internal/tg-avatar-v1/';
 
 const NOW_TTL = 5;
 const RESOLVE_TTL = 604800;
 const RESOLVE_MISS_TTL = 600;
 const AUDIO_TTL = 604800;
+const AVATAR_TTL = 1800;
+const AVATAR_MISS_TTL = 300;
 const JOB_TTL = 120;
 const YTDLP_POLL_MS = 1000;
 const YTDLP_MAX_POLLS = 45;
 const MAX_BUFFER_BYTES = 40 * 1024 * 1024;
+const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 
 const ALLOWED_ORIGINS = [/^https:\/\/(www\.)?k1ttyf\.xyz$/, /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/];
 const YT_URL_ID_RE = /(?:youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|v\/|shorts\/)|youtu\.be\/|[?&]v=)([a-zA-Z0-9_-]{11})/;
 const YT_RAW_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 const ISRC_RE = /^[A-Z0-9-]{8,20}$/i;
+const TG_USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{3,31}$/;
 
 const inflightAudio = new Map();
+const inflightAvatar = new Map();
 let hmacKeyCache = null;
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -186,7 +194,7 @@ const resolveVideoIdByIsrc = async (env, ctx, isrc) => {
     headers: {
       Cookie: cookie,
       Accept: 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'User-Agent': USER_AGENT,
     },
   });
 
@@ -712,6 +720,200 @@ const handleAudio = async (request, env, ctx, origin, url) => {
   }
 };
 
+const decodeHtmlAttr = (str) =>
+  str
+    .replace(/&amp;/gi, '&')
+    .replace(/&#0*38;/g, '&')
+    .replace(/&#x0*26;/gi, '&')
+    .replace(/&quot;/gi, '"');
+
+const extractTelegramAvatarUrl = async (res, pageUrl) => {
+  let rawSrc = null;
+  const rewriter = new HTMLRewriter().on('.tgme_page_photo_image', {
+    element(el) {
+      if (rawSrc !== null) return;
+      const src = el.getAttribute('src');
+      if (src && src.trim()) {
+        rawSrc = src.trim();
+      }
+    },
+  });
+
+  await rewriter.transform(res).arrayBuffer();
+  if (!rawSrc) return null;
+
+  const clean = decodeHtmlAttr(rawSrc).trim();
+  if (!clean || clean.startsWith('data:')) return null;
+
+  try {
+    const resolved = new URL(clean, pageUrl);
+    if (resolved.protocol !== 'https:' && resolved.protocol !== 'http:') return null;
+    return resolved.toString();
+  } catch {
+    return null;
+  }
+};
+
+const fetchTelegramAvatarUrl = async (username) => {
+  if (!username || !TG_USERNAME_RE.test(username)) return null;
+
+  const pageUrl = `${TELEGRAM_BASE_URL}${encodeURIComponent(username)}`;
+  const res = await fetch(pageUrl, {
+    headers: {
+      Accept: 'text/html,application/xhtml+xml',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'User-Agent': USER_AGENT,
+    },
+  });
+
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new Error(`telegram profile ${res.status}${await readSafeErrorText(res)}`);
+  }
+
+  try {
+    const finalHost = new URL(res.url || pageUrl).hostname.toLowerCase();
+    if (finalHost !== 't.me' && finalHost !== 'telegram.me' && !finalHost.endsWith('.t.me')) {
+      return null;
+    }
+  } catch {}
+
+  return extractTelegramAvatarUrl(res, res.url || pageUrl);
+};
+
+const cacheMissingAvatar = (ctx, cache, cacheKey) => {
+  ctx.waitUntil(cache.put(cacheKey, new Response('NONE', {
+    headers: {
+      'Content-Type': 'text/plain',
+      'Cache-Control': `public, max-age=${AVATAR_MISS_TTL}`,
+    },
+  })));
+};
+
+const fetchTelegramAvatar = async (ctx, username) => {
+  const cache = caches.default;
+  const cacheKey = new Request(AVATAR_CACHE_PREFIX + encodeURIComponent(username.toLowerCase()));
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    const cachedCt = (cached.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    if (!cachedCt.startsWith('image/')) return null;
+    return {
+      buf: await cached.arrayBuffer(),
+      contentType: cachedCt,
+    };
+  }
+
+  const avatarUrl = await fetchTelegramAvatarUrl(username);
+  if (!avatarUrl) {
+    cacheMissingAvatar(ctx, cache, cacheKey);
+    return null;
+  }
+
+  const imgRes = await fetch(avatarUrl, {
+    headers: {
+      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      'User-Agent': USER_AGENT,
+    },
+  });
+
+  if (imgRes.status === 404 || imgRes.status === 410) {
+    cacheMissingAvatar(ctx, cache, cacheKey);
+    return null;
+  }
+  if (!imgRes.ok) {
+    throw new Error(`telegram cdn ${imgRes.status}`);
+  }
+
+  const rawCt = (imgRes.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  if (!rawCt.startsWith('image/') || rawCt === 'image/svg+xml') {
+    cacheMissingAvatar(ctx, cache, cacheKey);
+    return null;
+  }
+
+  const cl = parseInt(imgRes.headers.get('Content-Length') || '0', 10);
+  if (cl > MAX_AVATAR_BYTES) {
+    throw new Error(`telegram avatar exceeds ${MAX_AVATAR_BYTES} bytes`);
+  }
+
+  const buf = await imgRes.arrayBuffer();
+  if (!buf.byteLength) {
+    cacheMissingAvatar(ctx, cache, cacheKey);
+    return null;
+  }
+  if (buf.byteLength > MAX_AVATAR_BYTES) {
+    throw new Error(`telegram avatar exceeds ${MAX_AVATAR_BYTES} bytes`);
+  }
+
+  ctx.waitUntil(cache.put(cacheKey, new Response(buf.slice(0), {
+    headers: {
+      'Content-Type': rawCt,
+      'Cache-Control': `public, max-age=${AVATAR_TTL}`,
+    },
+  })));
+
+  return { buf, contentType: rawCt };
+};
+
+const getOrFetchAvatar = (ctx, username) => {
+  const key = username.toLowerCase();
+  const existing = inflightAvatar.get(key);
+  if (existing) return existing;
+
+  const promise = fetchTelegramAvatar(ctx, key).finally(() => {
+    inflightAvatar.delete(key);
+  });
+  inflightAvatar.set(key, promise);
+  return promise;
+};
+
+const normalizeTelegramUsername = (raw) =>
+  String(raw || '')
+    .trim()
+    .replace(/^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\//i, '')
+    .replace(/^@/, '')
+    .replace(/[/?#].*$/, '')
+    .trim();
+
+const handleAvatar = async (request, env, ctx, origin) => {
+  try {
+    const rawUsername = String(env.TELEGRAM_USERNAME || '').trim();
+    if (!rawUsername) {
+      throw new Error('missing env: TELEGRAM_USERNAME');
+    }
+    const username = normalizeTelegramUsername(rawUsername);
+    if (!TG_USERNAME_RE.test(username)) {
+      throw new Error('invalid TELEGRAM_USERNAME');
+    }
+
+    const avatar = await getOrFetchAvatar(ctx, username);
+    if (!avatar) {
+      return new Response(null, {
+        status: 404,
+        headers: {
+          'Cache-Control': `public, max-age=${AVATAR_MISS_TTL}`,
+          ...corsHeaders(origin),
+        },
+      });
+    }
+
+    const isHead = request.method === 'HEAD';
+    return new Response(isHead ? null : avatar.buf, {
+      status: 200,
+      headers: {
+        'Content-Type': avatar.contentType,
+        'Content-Length': String(avatar.buf.byteLength),
+        'Cache-Control': `public, max-age=${AVATAR_TTL}`,
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'X-Content-Type-Options': 'nosniff',
+        ...corsHeaders(origin),
+      },
+    });
+  } catch (e) {
+    console.error('avatar error:', e);
+    return json({ error: 'upstream' }, origin, 502);
+  }
+};
+
 const computeNowTtl = (payload) => {
   if (!payload?.playing || !payload.durationMs || !payload.startMs) return NOW_TTL;
   const rem = Math.ceil((payload.durationMs - (Date.now() - payload.startMs)) / 1000);
@@ -737,6 +939,10 @@ export default {
 
     if ((request.method === 'GET' || request.method === 'HEAD') && pathname === '/audio') {
       return handleAudio(request, env, ctx, origin, url);
+    }
+
+    if ((request.method === 'GET' || request.method === 'HEAD') && pathname === '/avatar') {
+      return handleAvatar(request, env, ctx, origin);
     }
 
     if (request.method !== 'GET' || pathname !== '/now-playing') {

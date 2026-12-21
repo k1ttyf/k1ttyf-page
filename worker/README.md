@@ -5,6 +5,7 @@ Cloudflare Worker для карточки «Listening now» и синхронн�
 Маршруты:
 - `https://api.k1ttyf.xyz/now-playing` — метаданные текущего трека, таймкод и подписанная ссылка на аудиопоток.
 - `https://api.k1ttyf.xyz/audio?v=...&sig=...` — отдаёт и кэширует MP3. Поддерживает `Range` / `206 Partial Content` для перемотки к текущему таймкоду и проверяет HMAC-подпись, чтобы поток не дёргали со стороны.
+- `https://api.k1ttyf.xyz/avatar` — отдаёт и кэширует аватарку из Telegram для ника из секрета `TELEGRAM_USERNAME`. Если аватарки нет, возвращает `404`.
 
 ## Как работает синхронизация
 
@@ -26,6 +27,7 @@ Cloudflare Worker для карточки «Listening now» и синхронн�
 | `FEATUREFM_COOKIE` | Значение заголовка `Cookie` от `console-api.feature.fm` (`production.connect.sid=...; f_user=...;`) |
 | `YTDLP_API_URL` | Базовый URL вашего YT-DLP API: подойдут и `https://...`, и прямой `http://IP:PORT/api/v1` через `cloudflare:sockets` |
 | `YTDLP_API_KEY` | Ключ для заголовка `X-API-Key` вашего YT-DLP API |
+| `TELEGRAM_USERNAME` | Ник в Telegram для `/avatar` (например, `k1ttyf`) |
 
 ## Получение `SPOTIFY_REFRESH_TOKEN` (один раз)
 
@@ -74,6 +76,7 @@ npx wrangler secret put SPOTIFY_REFRESH_TOKEN
 npx wrangler secret put FEATUREFM_COOKIE
 npx wrangler secret put YTDLP_API_URL
 npx wrangler secret put YTDLP_API_KEY
+npx wrangler secret put TELEGRAM_USERNAME
 npx wrangler deploy
 ```
 
@@ -90,6 +93,7 @@ SPOTIFY_REFRESH_TOKEN=...
 FEATUREFM_COOKIE=production.connect.sid=...; f_user=...;
 YTDLP_API_URL=https://...
 YTDLP_API_KEY=...
+TELEGRAM_USERNAME=k1ttyf
 ```
 
 Запустите `npx wrangler dev` (поднимется на порту `8787`). Чтобы сайт брал данные локально, поменяйте `ENDPOINT` в `assets/js/lastfm.js`.
@@ -121,6 +125,7 @@ YTDLP_API_KEY=...
 - `feature.fm 401` / `feature.fm 403` — протухла сессия `FEATUREFM_COOKIE`, обновите её через `npx wrangler secret put FEATUREFM_COOKIE`.
 - `feature.fm: youtubemusic not found for isrc=...` — Feature.FM не нашёл этот ISRC на YouTube Music (результат кэшируется на 10 минут).
 - `ytdlp /download ...` / `ytdlp job failed: ...` / `ytdlp job timeout` — что-то упало или зависло на стороне вашего YT-DLP API.
+- `telegram profile ...` / `telegram cdn ...` — не удалось получить профиль Telegram или скачать аватарку с CDN.
 
 ### Другие проблемы
 
