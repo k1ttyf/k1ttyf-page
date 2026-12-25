@@ -8,6 +8,7 @@ const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 
 const TOKEN_CACHE_URL = 'https://cache.internal/spotify-token';
 const NOW_CACHE_URL = 'https://cache.internal/now-playing-v2';
+const ACTIVE_VIDEO_CACHE_URL = 'https://cache.internal/active-video-v1';
 const FFM_CACHE_PREFIX = 'https://cache.internal/ffm-video/';
 const JOB_CACHE_PREFIX = 'https://cache.internal/ytdlp-job-v2/';
 const AUDIO_CACHE_PREFIX = 'https://cache.internal/audio-mp3-v2/';
@@ -33,6 +34,8 @@ const TG_USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{3,31}$/;
 
 const inflightAudio = new Map();
 const inflightAvatar = new Map();
+const audioSubscribers = new Map();
+const cancelledVideos = new Set();
 let hmacKeyCache = null;
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -461,6 +464,58 @@ const createYtdlpJob = async (env, videoId) => {
   return String(data.job_id);
 };
 
+const cancelYtdlpJob = async (env, jobId) => {
+  if (!jobId) return;
+  try {
+    const res = await ytdlpFetch(env, 'POST', '/cancel', { job_id: jobId });
+    if (!res.ok && res.status !== 404 && res.status !== 409) {
+      console.warn(`ytdlp /cancel ${res.status}${await readSafeErrorText(res)}`);
+    }
+  } catch (e) {
+    console.warn('ytdlp /cancel error:', e);
+  }
+};
+
+const cancelPendingVideoJob = async (env, videoId) => {
+  if (!videoId || !env.YTDLP_API_URL || !env.YTDLP_API_KEY) return;
+  cancelledVideos.add(videoId);
+  const cache = caches.default;
+  const audioHit = await cache.match(new Request(AUDIO_CACHE_PREFIX + videoId));
+  if (audioHit) return;
+
+  const jobKey = new Request(JOB_CACHE_PREFIX + videoId);
+  const jobHit = await cache.match(jobKey);
+  if (!jobHit) return;
+
+  const jobId = (await jobHit.text()).trim();
+  await cache.delete(jobKey);
+  if (jobId) {
+    await cancelYtdlpJob(env, jobId);
+  }
+};
+
+const syncActiveVideoDownload = async (env, nextVideoId) => {
+  const cache = caches.default;
+  const activeKey = new Request(ACTIVE_VIDEO_CACHE_URL);
+  const prevHit = await cache.match(activeKey);
+  const prevVideoId = prevHit ? (await prevHit.text()).trim() : '';
+
+  if (nextVideoId) {
+    cancelledVideos.delete(nextVideoId);
+    if (prevVideoId !== nextVideoId) {
+      await cache.put(activeKey, new Response(nextVideoId, {
+        headers: { 'Cache-Control': `public, max-age=${JOB_TTL}` },
+      }));
+    }
+  } else if (prevVideoId) {
+    await cache.delete(activeKey);
+  }
+
+  if (prevVideoId && prevVideoId !== nextVideoId) {
+    await cancelPendingVideoJob(env, prevVideoId);
+  }
+};
+
 const downloadAudioViaYtdlp = async (env, ctx, videoId) => {
   const missing = ['YTDLP_API_URL', 'YTDLP_API_KEY'].filter((k) => !env[k]);
   if (missing.length) throw new Error(`missing env: ${missing.join(', ')}`);
@@ -477,10 +532,17 @@ const downloadAudioViaYtdlp = async (env, ctx, videoId) => {
 
   const jobKey = new Request(JOB_CACHE_PREFIX + videoId);
   const jobHit = await cache.match(jobKey);
-  let jobId = jobHit ? await jobHit.text() : '';
+  let jobId = jobHit ? (await jobHit.text()).trim() : '';
 
   if (!jobId) {
+    if (cancelledVideos.has(videoId)) {
+      throw new Error(`ytdlp job cancelled before start for video=${videoId}`);
+    }
     jobId = await createYtdlpJob(env, videoId);
+    if (cancelledVideos.has(videoId)) {
+      ctx.waitUntil(cancelYtdlpJob(env, jobId));
+      throw new Error(`ytdlp job cancelled for video=${videoId}`);
+    }
     await cache.put(jobKey, new Response(jobId, {
       headers: { 'Cache-Control': `public, max-age=${JOB_TTL}` },
     }));
@@ -488,9 +550,20 @@ const downloadAudioViaYtdlp = async (env, ctx, videoId) => {
 
   let completed = false;
   for (let i = 0; i < YTDLP_MAX_POLLS; i++) {
+    if (cancelledVideos.has(videoId)) {
+      ctx.waitUntil(Promise.all([
+        cache.delete(jobKey),
+        cancelYtdlpJob(env, jobId),
+      ]));
+      throw new Error(`ytdlp job cancelled for video=${videoId}`);
+    }
+
     const statusRes = await ytdlpFetch(env, 'GET', `/jobs/${encodeURIComponent(jobId)}`);
     if (statusRes.status === 404 && jobHit && i === 0) {
       await cache.delete(jobKey);
+      if (cancelledVideos.has(videoId)) {
+        throw new Error(`ytdlp job cancelled for video=${videoId}`);
+      }
       jobId = await createYtdlpJob(env, videoId);
       await cache.put(jobKey, new Response(jobId, {
         headers: { 'Cache-Control': `public, max-age=${JOB_TTL}` },
@@ -522,6 +595,10 @@ const downloadAudioViaYtdlp = async (env, ctx, videoId) => {
   }
 
   if (!completed) {
+    ctx.waitUntil(Promise.all([
+      cache.delete(jobKey),
+      cancelYtdlpJob(env, jobId),
+    ]));
     throw new Error(`ytdlp job timeout (${YTDLP_MAX_POLLS}s) for video=${videoId}`);
   }
 
@@ -623,16 +700,18 @@ const serveAudioBuffer = (buf, contentType, request, origin) => {
 };
 
 const resolveAudioUrl = async (env, ctx, isrc, requestUrl) => {
-  if (!isrc) return '';
+  if (!isrc) return { audioUrl: '', videoId: '' };
   const missing = ['FEATUREFM_COOKIE', 'YTDLP_API_URL', 'YTDLP_API_KEY'].filter((k) => !env[k]);
   if (missing.length) {
     console.error(`audio resolve error: missing env: ${missing.join(', ')}`);
-    return '';
+    return { audioUrl: '', videoId: '' };
   }
 
   try {
     const videoId = await resolveVideoIdByIsrc(env, ctx, isrc);
-    if (!videoId) return '';
+    if (!videoId) return { audioUrl: '', videoId: '' };
+
+    cancelledVideos.delete(videoId);
 
     const sig = await signVideoId(env.YTDLP_API_KEY, videoId);
     const endpoint = new URL('/audio', requestUrl);
@@ -641,14 +720,16 @@ const resolveAudioUrl = async (env, ctx, isrc, requestUrl) => {
 
     ctx.waitUntil(
       getOrFetchAudio(env, ctx, videoId).catch((e) => {
-        console.error('audio prewarm error:', e);
+        if (!String(e?.message || '').includes('ytdlp job cancelled')) {
+          console.error('audio prewarm error:', e);
+        }
       }),
     );
 
-    return endpoint.toString();
+    return { audioUrl: endpoint.toString(), videoId };
   } catch (e) {
     console.error('audio resolve error:', e);
-    return '';
+    return { audioUrl: '', videoId: '' };
   }
 };
 
@@ -661,19 +742,24 @@ const buildNowPlaying = async (env, ctx, requestUrl) => {
     res = await fetchCurrentlyPlaying(token);
   }
 
-  if (res.status === 204) return { playing: false };
+  if (res.status === 204) {
+    ctx.waitUntil(syncActiveVideoDownload(env, '').catch(() => {}));
+    return { playing: false };
+  }
   if (!res.ok) {
     throw new Error(`spotify currently-playing ${res.status}${await readSafeErrorText(res)}`);
   }
 
   const data = await res.json();
   if (!data?.is_playing || !data?.item || data.item.type !== 'track') {
+    ctx.waitUntil(syncActiveVideoDownload(env, '').catch(() => {}));
     return { playing: false };
   }
 
   const track = data.item;
   const isrc = track.external_ids?.isrc || '';
-  const audioUrl = await resolveAudioUrl(env, ctx, isrc, requestUrl);
+  const { audioUrl, videoId } = await resolveAudioUrl(env, ctx, isrc, requestUrl);
+  ctx.waitUntil(syncActiveVideoDownload(env, videoId).catch(() => {}));
 
   return {
     playing: true,
@@ -702,6 +788,36 @@ const handleAudio = async (request, env, ctx, origin, url) => {
     return json({ error: 'forbidden' }, origin, 403);
   }
 
+  cancelledVideos.delete(videoId);
+
+  let aborted = false;
+  audioSubscribers.set(videoId, (audioSubscribers.get(videoId) || 0) + 1);
+
+  const onAbort = () => {
+    if (aborted) return;
+    aborted = true;
+    const remaining = (audioSubscribers.get(videoId) || 1) - 1;
+    if (remaining <= 0) {
+      audioSubscribers.delete(videoId);
+      ctx.waitUntil((async () => {
+        const activeHit = await caches.default.match(new Request(ACTIVE_VIDEO_CACHE_URL));
+        const activeId = activeHit ? (await activeHit.text()).trim() : '';
+        if (activeId !== videoId) {
+          await cancelPendingVideoJob(env, videoId);
+        }
+      })());
+    } else {
+      audioSubscribers.set(videoId, remaining);
+    }
+  };
+  if (request.signal) {
+    if (request.signal.aborted) {
+      onAbort();
+      return new Response(null, { status: 499, headers: corsHeaders(origin) });
+    }
+    request.signal.addEventListener('abort', onAbort, { once: true });
+  }
+
   try {
     const audio = await getOrFetchAudio(env, ctx, videoId);
     if (audio.stream) {
@@ -715,8 +831,20 @@ const handleAudio = async (request, env, ctx, origin, url) => {
     }
     return serveAudioBuffer(audio.buf, audio.contentType, request, origin);
   } catch (e) {
+    if (aborted || String(e?.message || '').includes('ytdlp job cancelled')) {
+      return new Response(null, { status: 499, headers: corsHeaders(origin) });
+    }
     console.error('audio stream error:', e);
     return json({ error: 'upstream' }, origin, 502);
+  } finally {
+    if (!aborted) {
+      const remaining = (audioSubscribers.get(videoId) || 1) - 1;
+      if (remaining <= 0) audioSubscribers.delete(videoId);
+      else audioSubscribers.set(videoId, remaining);
+    }
+    if (request.signal) {
+      request.signal.removeEventListener('abort', onAbort);
+    }
   }
 };
 

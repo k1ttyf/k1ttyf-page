@@ -15,7 +15,37 @@ Cloudflare Worker для карточки «Listening now» и синхронн�
 
 Если поставить Spotify на паузу, плеер на сайте тоже встанет на паузу. Уже загруженный MP3 при этом не сбрасывается, поэтому после снятия с паузы трек сразу пойдёт с того же места. При желании посетитель может сам нажать паузу или поменять громкость кнопками плеера.
 
-Связка `ISRC → YouTube Music ID` и готовые MP3 лежат в `caches.default` 7 дней. Параллельные запросы к одному и тому же треку склеиваются, чтобы не создавать лишние задачи в YT-DLP.
+Связка `ISRC → YouTube Music ID` и готовые MP3 лежат в `caches.default` 7 дней. Параллельные запросы к одному и тому же треку склеиваются, чтобы не создавать лишние задачи в YT-DLP. Если переключить трек до завершения скачивания (или если задача превысила лимит ожидания / клиент оборвал соединение с уже неактуальным треком), воркер вызывает `POST /api/v1/cancel`, чтобы снять задачу с очереди и остановить подпроцесс `yt-dlp`.
+
+## Бэкенд YT-DLP API (`k1ttyf/yt-dlp-api`)
+
+Для извлечения и скачивания MP3 воркер использует self-hosted сервис [**k1ttyf/yt-dlp-api**](https://github.com/k1ttyf/yt-dlp-api) (FastAPI + `yt-dlp` + `bgutil-ytdlp-pot-provider` для PO-токенов на серверных IP).
+
+Задействованные эндпоинты (с заголовком `X-API-Key`):
+- `POST /api/v1/download` (`extract_audio: true`, `audio_format: "mp3"`) — постановка задачи в очередь (или переиспользование активной/закэшированной загрузки на диске).
+- `GET /api/v1/jobs/{job_id}` и `GET /api/v1/jobs/{job_id}/file` — опрос статуса и загрузка готового MP3.
+- `POST /api/v1/cancel` (`{"job_id": "..."}`) — отмена задачи в очереди или остановка запущенного процесса `yt-dlp` при смене трека или таймауте.
+
+Быстрый запуск на VPS через Docker Compose:
+
+```sh
+git clone https://github.com/k1ttyf/yt-dlp-api.git
+cd yt-dlp-api
+mkdir -p downloads cookies logs
+
+cat > .env << 'EOF'
+API_KEY=["ваш-секретный-ключ"]
+ALLOW_DEGRADED_START=true
+EOF
+
+# Положите экспортированные куки YouTube в ./cookies/youtube.txt
+# (инструкция по экспорту через SSH SOCKS5 туннель есть в README репозитория yt-dlp-api)
+sudo chown -R 1000:1000 ./cookies ./downloads ./logs
+
+docker compose up -d --build
+```
+
+После запуска укажите адрес сервиса с префиксом `/api/v1` в секрете `YTDLP_API_URL` (например, `https://ytdlp.example.com/api/v1` или напрямую `http://IP:8000/api/v1` — для прямых `IP:PORT` воркер сам переключится на `cloudflare:sockets`), а ключ из `API_KEY` — в `YTDLP_API_KEY`.
 
 ## Секреты воркера
 
@@ -25,8 +55,8 @@ Cloudflare Worker для карточки «Listening now» и синхронн�
 | `SPOTIFY_CLIENT_SECRET` | Client Secret приложения Spotify |
 | `SPOTIFY_REFRESH_TOKEN` | Refresh token со scope `user-read-currently-playing` |
 | `FEATUREFM_COOKIE` | Значение заголовка `Cookie` от `console-api.feature.fm` (`production.connect.sid=...; f_user=...;`) |
-| `YTDLP_API_URL` | Базовый URL вашего YT-DLP API: подойдут и `https://...`, и прямой `http://IP:PORT/api/v1` через `cloudflare:sockets` |
-| `YTDLP_API_KEY` | Ключ для заголовка `X-API-Key` вашего YT-DLP API |
+| `YTDLP_API_URL` | Базовый URL сервиса [k1ttyf/yt-dlp-api](https://github.com/k1ttyf/yt-dlp-api) с `/api/v1`: подойдут и `https://.../api/v1`, и прямой `http://IP:PORT/api/v1` через `cloudflare:sockets` |
+| `YTDLP_API_KEY` | Ключ для заголовка `X-API-Key` вашего инстанса `yt-dlp-api` |
 | `TELEGRAM_USERNAME` | Ник в Telegram для `/avatar` (например, `k1ttyf`) |
 
 ## Получение `SPOTIFY_REFRESH_TOKEN` (один раз)
